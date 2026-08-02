@@ -94,6 +94,13 @@ by wire or check moves no money through Stripe. Leave the suspense account it
 lands in unmapped; the report then names the account and the amount, which is
 the diagnosis. Mapping it to `ignore` hides half of it.
 
+**A sync still in flight.** A partial ledger is indistinguishable from a
+connector that dropped an entry -- both read as missing money. This is the most
+likely false positive, and it happened on the very first real run here: the
+payout entry had landed and the sales entry had not, reporting a discrepancy the
+exact size of the month's revenue. Before investigating any discrepancy, re-run
+it. `history.jsonl` makes a one-off obvious next to a delta that persists.
+
 **Fees.** The most common real finding. Connectors that derive fees from charge
 objects rather than balance transactions miss fee adjustments and Radar
 charges.
