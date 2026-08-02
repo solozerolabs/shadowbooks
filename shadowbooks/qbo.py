@@ -20,7 +20,11 @@ import urllib.parse
 import urllib.request
 from decimal import Decimal
 
-API = "https://quickbooks.api.intuit.com/v3/company"
+# Prod by default. Point QBO_API_BASE at
+# https://sandbox-quickbooks.api.intuit.com/v3/company to rehearse against a
+# sandbox company -- the writer's --post belongs there until the checker has
+# refereed it for a full month.
+API = os.environ.get("QBO_API_BASE", "https://quickbooks.api.intuit.com/v3/company")
 MINOR_VERSION = "75"
 
 # Scanned to tell "the connector posted nothing" apart from "the connector
