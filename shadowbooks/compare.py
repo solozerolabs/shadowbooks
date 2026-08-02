@@ -66,7 +66,11 @@ def compare(stripe_summary: dict, qbo_totals: dict, mapping: dict[str, str],
     lines = [
         ("gross", stripe_summary["total_gross"], -buckets["gross"]),
         ("fees", stripe_summary["total_fees"], buckets["fees"]),
-        ("net", stripe_summary["total_net"], buckets["clearing"]),
+        # The clearing account tracks the Stripe balance, so it faces the
+        # balance CHANGE -- gross less fees less payouts -- not gross less fees.
+        # Comparing it against the latter reports a false discrepancy the exact
+        # size of the month's payouts, every month money actually landed.
+        ("clearing", stripe_summary["balance_change"], buckets["clearing"]),
     ]
     deltas = [
         {"bucket": name, "stripe_cents": s, "qbo_cents": q, "delta_cents": s - q,
@@ -94,7 +98,8 @@ def compare(stripe_summary: dict, qbo_totals: dict, mapping: dict[str, str],
         "uncategorised_stripe": uncategorised,
         "stripe": {"txn_count": stripe_summary["txn_count"],
                    "by_category": stripe_summary["gross"],
-                   "fees_by_category": stripe_summary["fees"]},
+                   "fees_by_category": stripe_summary["fees"],
+                   "total_movement": stripe_summary["total_movement"]},
         "qbo": {"entity": qbo_totals["entity"], "doc_count": qbo_totals["doc_count"],
                 "line_count": qbo_totals["line_count"],
                 "by_account": qbo_totals["by_account"],

@@ -100,6 +100,24 @@ def month_bounds(month: str, tz_name: str = DEFAULT_TZ) -> tuple[int, int, str, 
     )
 
 
+# Categories that move money between the Stripe balance and somewhere external
+# -- a bank account, or a Stripe Capital loan. They are not revenue and not
+# expense; they are the balance draining. Summing them alongside charges makes
+# `gross` come out as "charges minus payouts", which matches no account in any
+# chart and reports a false discrepancy every month that money actually landed.
+#
+# A category absent from this set counts as gross. That is the deliberate
+# default: an unknown category shows up as a delta rather than vanishing, and a
+# visible delta gets investigated where a silent omission does not.
+MOVEMENT_CATEGORIES = frozenset({
+    "payout", "payout_reversal",
+    "topup", "topup_reversal",
+    "transfer", "transfer_reversal",
+    "financing_payout", "financing_payout_reversal",
+    "financing_paydown", "financing_paydown_reversal",
+})
+
+
 def category_of(txn: dict) -> str:
     """The bucket a balance transaction belongs to.
 
@@ -121,6 +139,13 @@ def summarise_rows(txns: list[dict], month: str, tz_name: str = DEFAULT_TZ) -> d
         gross[category] += txn["amount"]
         fees[category] += txn["fee"]
 
+    # Split before summing. Payouts and transfers drain the balance; they are
+    # not sales, and the revenue accounts they would otherwise contaminate hold
+    # no record of them.
+    total_gross = sum(v for c, v in gross.items() if c not in MOVEMENT_CATEGORIES)
+    total_movement = sum(v for c, v in gross.items() if c in MOVEMENT_CATEGORIES)
+    total_fees = sum(fees.values())
+
     _, _, first_day, last_day = month_bounds(month, tz_name)
     return {
         "month": month,
@@ -130,9 +155,14 @@ def summarise_rows(txns: list[dict], month: str, tz_name: str = DEFAULT_TZ) -> d
         "txn_count": len(txns),
         "gross": dict(gross),
         "fees": dict(fees),
-        "total_gross": sum(gross.values()),
-        "total_fees": sum(fees.values()),
-        "total_net": sum(gross.values()) - sum(fees.values()),
+        "total_gross": total_gross,
+        "total_fees": total_fees,
+        "total_movement": total_movement,
+        # What the Stripe balance did over the month: what came in, less what
+        # Stripe took, less what was paid out. This is the number that faces
+        # the clearing account, and it is the only one of the three that a
+        # payout is allowed to touch.
+        "balance_change": total_gross - total_fees + total_movement,
         "uncategorised": sorted(c for c in gross if c.startswith("uncategorised:")),
     }
 

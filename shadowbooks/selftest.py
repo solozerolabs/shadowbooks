@@ -63,8 +63,24 @@ def _stripe_side() -> None:
     assert summary["gross"]["uncategorised:something_new"] == -5000
     assert summary["total_gross"] == 5000
     assert summary["total_fees"] == 320
-    assert summary["total_net"] == 4680
+    assert summary["balance_change"] == 4680
+    assert summary["total_movement"] == 0
     assert summary["uncategorised"] == ["uncategorised:something_new"]
+
+    # A payout drains the balance. It is not a sale, and the revenue accounts
+    # it would otherwise be compared against hold no trace of it.
+    with_payout = stripe.summarise_rows(
+        [{"reporting_category": "charge", "amount": 100000, "fee": 3200},
+         {"reporting_category": "payout", "amount": -96800, "fee": 0}], "2026-05")
+    assert with_payout["total_gross"] == 100000, "a payout is not revenue"
+    assert with_payout["total_movement"] == -96800
+    assert with_payout["balance_change"] == 0, "everything collected was paid out"
+
+    # An unknown category counts as gross rather than disappearing: visible as
+    # a delta beats silently absent.
+    novel = stripe.summarise_rows(
+        [{"reporting_category": "some_new_thing", "amount": 500, "fee": 0}], "2026-05")
+    assert novel["total_gross"] == 500 and novel["total_movement"] == 0
 
 
 def _je(account: str, amount, posting: str) -> dict:
@@ -136,13 +152,13 @@ def _comparison() -> None:
     for gross_c, fees_c, expect in [(100000, 3300, "fees"), (100000, 3200, None)]:
         got = cmp.compare(stripe_side, _books(gross_c, fees_c), MAPPING)
         by = {d["bucket"]: d["delta_cents"] for d in got["deltas"]}
-        assert set(by) == {"gross", "fees", "net"}, by
+        assert set(by) == {"gross", "fees", "clearing"}, by
         if expect == "fees":
             assert by["fees"] == -100, by      # books overstate the fee by $1
-            assert by["net"] == 100, by        # and understate net by the same
+            assert by["clearing"] == 100, by   # and understate the balance by the same
             assert got["status"] == "DISCREPANCY"
         else:
-            assert by == {"gross": 0, "fees": 0, "net": 0}, by
+            assert by == {"gross": 0, "fees": 0, "clearing": 0}, by
 
     # A fee-only error must be caught even though gross agrees exactly.
     fee_only = cmp.compare(stripe_side, _books(100000, 4000), MAPPING)
@@ -190,6 +206,30 @@ def _comparison() -> None:
                 {"reporting_category": None, "type": "mystery", "amount": 0, "fee": 0}]
     odd = cmp.compare(stripe.summarise_rows(odd_rows, "2026-05"), _books(100000, 3200), MAPPING)
     assert odd["status"] == "DISCREPANCY", "an unclassified Stripe row is not a clean month"
+
+    # THE REGRESSION. A month where the money actually landed in the bank.
+    # Stripe reports the payout as a negative balance transaction; the books
+    # record the charge in revenue and the payout as the clearing account
+    # draining into Mercury. Summing the payout into gross -- which this did
+    # until a screenshot of the real payout mapping exposed it -- reported a
+    # false discrepancy the exact size of the payout, every single month.
+    paid_out = stripe.summarise_rows(
+        [{"reporting_category": "charge", "amount": 100000, "fee": 3200},
+         {"reporting_category": "payout", "amount": -96800, "fee": 0}], "2026-05")
+    real_books = {"entity": "JournalEntry", "period_start": "2026-05-01",
+                  "period_end": "2026-05-31", "doc_count": 2, "line_count": 4,
+                  "by_account": {"Sales": -100000, "Stripe Fees": 3200,
+                                 "Stripe Clearing": 0,     # filled then drained
+                                 "Mercury Checking": 96800}}
+    mapping = {**MAPPING, "Mercury Checking": "ignore"}
+    settled = cmp.compare(paid_out, real_books, mapping)
+    assert settled["status"] == "OK", settled["deltas"]
+    assert {d["bucket"]: d["delta_cents"] for d in settled["deltas"]} == \
+        {"gross": 0, "fees": 0, "clearing": 0}
+
+    # And a payout the books never recorded still shows up.
+    lost = {**real_books, "by_account": {**real_books["by_account"], "Stripe Clearing": 96800}}
+    assert cmp.compare(paid_out, lost, mapping)["status"] == "DISCREPANCY"
 
     # THE IMPORTANT ONE. Two empty sides agree perfectly and prove nothing.
     nothing = {"entity": "JournalEntry", "doc_count": 0, "line_count": 0,
