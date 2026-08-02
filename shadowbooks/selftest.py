@@ -1,0 +1,208 @@
+"""Assertions that fail when the logic breaks, not when it changes shape.
+
+Every case here was written by breaking the thing it covers first and checking
+the assertion went red. A test that passes against the bug is decoration, and
+the expensive way to find that out is in production. Three of these exist
+because a mutant survived an earlier version of this file.
+
+    python -m shadowbooks --self-test
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import tempfile
+import zoneinfo
+from pathlib import Path
+
+from . import compare as cmp
+from . import qbo, stripe
+
+TZ = stripe.DEFAULT_TZ
+
+
+def _month_maths() -> None:
+    # Adjacent months share one instant exactly: no gap, no overlap.
+    for year, mon in [(2026, 1), (2026, 5), (2026, 12), (2026, 3), (2026, 11)]:
+        _, end, _, _ = stripe.month_bounds(f"{year}-{mon:02d}")
+        nxt, _, _, _ = stripe.month_bounds(f"{year + (mon == 12)}-{mon % 12 + 1:02d}")
+        assert end == nxt, f"{year}-{mon} ends {end}, next starts {nxt}"
+
+    # March and November cross a DST transition and are still real months.
+    mar_start, mar_end, _, _ = stripe.month_bounds("2026-03")
+    assert (mar_end - mar_start) == 31 * 86400 - 3600, "March runs an hour short (DST)"
+    nov_start, nov_end, _, _ = stripe.month_bounds("2026-11")
+    assert (nov_end - nov_start) == 30 * 86400 + 3600, "November runs an hour long (DST)"
+
+    # 6pm Pacific on the last day is already next month in UTC. The bug this
+    # bound replaced put every such charge into the following month.
+    late = dt.datetime(2026, 5, 31, 18, 0, tzinfo=zoneinfo.ZoneInfo(TZ))
+    may_start, may_end, _, _ = stripe.month_bounds("2026-05")
+    assert may_start <= late.timestamp() < may_end, "evening Pacific on the 31st stays in May"
+
+    assert stripe.canonical_month("2026-5") == stripe.canonical_month(" 2026-05 ") == "2026-05"
+    assert stripe.month_bounds("2026-05")[3] == "2026-05-31"
+    assert stripe.month_bounds("2026-02")[3] == "2026-02-28"  # not a leap year
+    assert stripe.month_bounds("2024-02")[3] == "2024-02-29"  # this one is
+
+    for bad in ("2026-13", "2026-0"):
+        try:
+            stripe.canonical_month(bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{bad} should not parse as a month")
+
+
+def _stripe_side() -> None:
+    # An unrecognised row stays visible and stays summed. Dropping it is what
+    # turns a $100 dispute into silence.
+    rows = [{"reporting_category": "charge", "amount": 10000, "fee": 320},
+            {"reporting_category": None, "type": "something_new", "amount": -5000, "fee": 0}]
+    summary = stripe.summarise_rows(rows, "2026-05")
+    assert summary["gross"]["uncategorised:something_new"] == -5000
+    assert summary["total_gross"] == 5000
+    assert summary["total_fees"] == 320
+    assert summary["total_net"] == 4680
+    assert summary["uncategorised"] == ["uncategorised:something_new"]
+
+
+def _je(account: str, amount, posting: str) -> dict:
+    return {"Line": [{"Amount": amount,
+                      "JournalEntryLineDetail": {"PostingType": posting,
+                                                 "AccountRef": {"name": account}}}]}
+
+
+def _qbo_side() -> None:
+    # Money, not floats: 0.29 * 100 is 28.999999999999996 in binary.
+    assert qbo.to_cents(0.29) == 29
+    assert qbo.to_cents("0.07") == 7
+    assert qbo.to_cents(1234.56) == 123456
+
+    # Debit positive, credit negative -- asserted on the real function.
+    totals, lines = qbo.totals_from_docs([_je("Sales", 100.00, "Credit"),
+                                          _je("Stripe Fees", 3.20, "Debit")])
+    assert totals == {"Sales": -10000, "Stripe Fees": 320}, totals
+    assert lines == 2
+
+    # A description-only line carries no money and must not count as one.
+    totals, lines = qbo.totals_from_docs([{"Line": [{"Description": "memo"}]}])
+    assert totals == {} and lines == 0
+
+    # Two documents hitting one account accumulate rather than overwrite.
+    totals, _ = qbo.totals_from_docs([_je("Sales", 10.00, "Credit"),
+                                      _je("Sales", 5.00, "Credit")])
+    assert totals == {"Sales": -1500}, totals
+
+
+MAPPING = {"Sales": "gross", "Stripe Fees": "fees",
+           "Stripe Clearing": "clearing", "Sales Tax Payable": "ignore"}
+
+
+def _books(gross: int, fees: int) -> dict:
+    """A connector's entry for a month: credit revenue, debit fees, debit cash."""
+    return {"entity": "JournalEntry", "period_start": "2026-05-01", "period_end": "2026-05-31",
+            "doc_count": 1, "line_count": 3,
+            "by_account": {"Sales": -gross, "Stripe Fees": fees,
+                           "Stripe Clearing": gross - fees}}
+
+
+def _comparison() -> None:
+    stripe_side = stripe.summarise_rows(
+        [{"reporting_category": "charge", "amount": 100000, "fee": 3200}], "2026-05")
+
+    agreed = cmp.compare(stripe_side, _books(100000, 3200), MAPPING)
+    assert agreed["status"] == "OK", agreed["deltas"]
+    assert all(d["delta_cents"] == 0 for d in agreed["deltas"])
+
+    # The sign flip is real: had gross NOT been negated, a correct month would
+    # read as a 2,000.00 delta. This is the assertion that caught it.
+    naive = [d for d in agreed["deltas"] if d["bucket"] == "gross"][0]
+    assert naive["qbo_cents"] == 100000, "revenue is credit-normal and must be flipped once"
+
+    # A connector that drops a penny is caught.
+    off = cmp.compare(stripe_side, _books(99999, 3200), MAPPING)
+    assert off["status"] == "DISCREPANCY"
+    assert [d for d in off["deltas"] if d["bucket"] == "gross"][0]["delta_cents"] == 1
+
+    # ...unless the run was told a penny is acceptable.
+    assert cmp.compare(stripe_side, _books(99999, 3200), MAPPING,
+                       tolerance_cents=1)["status"] == "OK"
+
+    # Money in an account nobody mapped blocks OK and gets named.
+    stray = _books(100000, 3200)
+    stray["by_account"]["Some New Account"] = 4200
+    strayed = cmp.compare(stripe_side, stray, MAPPING)
+    assert strayed["status"] == "DISCREPANCY"
+    assert strayed["unmapped_accounts"] == ["Some New Account"]
+    # ...and its money is NOT folded into a bucket, which would hide it as zero.
+    assert all(d["delta_cents"] == 0 for d in strayed["deltas"]), \
+        "an unmapped account must not silently land in a bucket"
+
+    # An ignored account is excluded from every bucket without blocking OK.
+    taxed = _books(100000, 3200)
+    taxed["by_account"]["Sales Tax Payable"] = -900
+    assert cmp.compare(stripe_side, taxed, MAPPING)["status"] == "OK"
+
+    # A Stripe row with no reporting_category blocks OK even when totals agree.
+    odd_rows = [{"reporting_category": "charge", "amount": 100000, "fee": 3200},
+                {"reporting_category": None, "type": "mystery", "amount": 0, "fee": 0}]
+    odd = cmp.compare(stripe.summarise_rows(odd_rows, "2026-05"), _books(100000, 3200), MAPPING)
+    assert odd["status"] == "DISCREPANCY", "an unclassified Stripe row is not a clean month"
+
+    # THE IMPORTANT ONE. Two empty sides agree perfectly and prove nothing.
+    empty = cmp.compare(stripe.summarise_rows([], "2026-05"),
+                        {"entity": "JournalEntry", "doc_count": 0, "line_count": 0,
+                         "by_account": {}, "period_start": "", "period_end": ""}, MAPPING)
+    assert empty["status"] == "NO_DATA", "nothing-vs-nothing must never report OK"
+
+
+def _mapping_file() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "m.json"
+        path.write_text(json.dumps({"accounts": {"Sales": "gross"}}))
+        assert cmp.load_mapping(path) == {"Sales": "gross"}
+
+        path.write_text(json.dumps({"accounts": {"Sales": "revenue"}}))
+        try:
+            cmp.load_mapping(path)
+        except cmp.MappingError:
+            pass
+        else:
+            raise AssertionError("a typo'd bucket must be rejected, not ignored")
+
+        path.write_text(json.dumps({"accounts": {}}))
+        try:
+            cmp.load_mapping(path)
+        except cmp.MappingError:
+            pass
+        else:
+            raise AssertionError("an empty mapping maps nothing and must be rejected")
+
+
+def _reports() -> None:
+    stripe_side = stripe.summarise_rows(
+        [{"reporting_category": "charge", "amount": 100000, "fee": 3200}], "2026-05")
+    result = cmp.compare(stripe_side, _books(99999, 3200), MAPPING)
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = cmp.write_reports(result, tmp)
+        body = paths["markdown"].read_text()
+        assert "DISCREPANCY" in body and "0.01" in body
+        assert json.loads(paths["json"].read_text())["status"] == "DISCREPANCY"
+
+        cmp.write_reports(result, tmp)  # a second run appends rather than truncates
+        assert len(paths["history"].read_text().strip().splitlines()) == 2
+
+    # Rendering must survive an empty month rather than dividing by zero widths.
+    blank = cmp.compare(stripe.summarise_rows([], "2026-05"),
+                        {"entity": "JournalEntry", "doc_count": 0, "line_count": 0,
+                         "by_account": {}, "period_start": "", "period_end": ""}, MAPPING)
+    assert "NO DATA" in cmp.render(blank)
+
+
+def run() -> int:
+    for check in (_month_maths, _stripe_side, _qbo_side, _comparison,
+                  _mapping_file, _reports):
+        check()
+    print("self-test OK")
+    return 0

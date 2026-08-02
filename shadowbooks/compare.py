@@ -1,0 +1,184 @@
+"""Diff what Stripe says happened against what the connector posted.
+
+Two things this deliberately refuses to do.
+
+It does not call a match on empty inputs. A month with no Stripe activity and no
+posted entries agrees perfectly and proves nothing; that is reported as NO_DATA,
+never as OK. A green light earned by having nothing to check is the most
+expensive kind of false confidence.
+
+It does not quietly ignore an account it was not told about. Anything posted to
+an unmapped account is named in the report and blocks OK. The alternative --
+summing only the accounts in the mapping -- means the one account nobody thought
+to configure is exactly the one whose drift never surfaces.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+# Where each side's money is expected to land.
+#   gross    -- revenue accounts, credit-normal
+#   fees     -- processor fee expense, debit-normal
+#   clearing -- the Stripe balance/undeposited-funds asset, debit-normal
+#   ignore   -- known and deliberately excluded (tax liability, transfers out)
+BUCKETS = ("gross", "fees", "clearing", "ignore")
+
+
+class MappingError(ValueError):
+    pass
+
+
+def load_mapping(path: str | Path) -> dict[str, str]:
+    raw = json.loads(Path(path).read_text())
+    accounts = raw.get("accounts")
+    if not isinstance(accounts, dict) or not accounts:
+        raise MappingError(f"{path}: expected a non-empty object under 'accounts'")
+    bad = {a: b for a, b in accounts.items() if b not in BUCKETS}
+    if bad:
+        raise MappingError(f"{path}: unknown bucket(s) {bad}; valid buckets are {list(BUCKETS)}")
+    return accounts
+
+
+def _bucket_totals(by_account: dict[str, int], mapping: dict[str, str]) -> tuple[dict, list[str]]:
+    """Fold QBO's signed cents into buckets, and name what fell outside them."""
+    totals = dict.fromkeys(BUCKETS, 0)
+    unmapped = []
+    for account, signed in by_account.items():
+        bucket = mapping.get(account)
+        if bucket is None:
+            unmapped.append(account)
+            continue
+        totals[bucket] += signed
+    return totals, sorted(unmapped)
+
+
+def compare(stripe_summary: dict, qbo_totals: dict, mapping: dict[str, str],
+            tolerance_cents: int = 0) -> dict:
+    """Line the two sides up in one sign convention and subtract.
+
+    QBO arrives debit-positive. Revenue is credit-normal, so the gross bucket is
+    negated exactly once, here, to face Stripe's money-in-is-positive gross.
+    Fees and clearing are debit-normal and need no flip.
+    """
+    buckets, unmapped = _bucket_totals(qbo_totals["by_account"], mapping)
+
+    lines = [
+        ("gross", stripe_summary["total_gross"], -buckets["gross"]),
+        ("fees", stripe_summary["total_fees"], buckets["fees"]),
+        ("net", stripe_summary["total_net"], buckets["clearing"]),
+    ]
+    deltas = [
+        {"bucket": name, "stripe_cents": s, "qbo_cents": q, "delta_cents": s - q,
+         "within_tolerance": abs(s - q) <= tolerance_cents}
+        for name, s, q in lines
+    ]
+
+    empty = stripe_summary["txn_count"] == 0 and qbo_totals["line_count"] == 0
+    uncategorised = stripe_summary.get("uncategorised", [])
+    if empty:
+        status = "NO_DATA"
+    elif all(d["within_tolerance"] for d in deltas) and not unmapped and not uncategorised:
+        status = "OK"
+    else:
+        status = "DISCREPANCY"
+
+    return {
+        "month": stripe_summary["month"],
+        "period": [stripe_summary["period_start"], stripe_summary["period_end"]],
+        "tz": stripe_summary["tz"],
+        "status": status,
+        "tolerance_cents": tolerance_cents,
+        "deltas": deltas,
+        "unmapped_accounts": unmapped,
+        "uncategorised_stripe": uncategorised,
+        "stripe": {"txn_count": stripe_summary["txn_count"],
+                   "by_category": stripe_summary["gross"],
+                   "fees_by_category": stripe_summary["fees"]},
+        "qbo": {"entity": qbo_totals["entity"], "doc_count": qbo_totals["doc_count"],
+                "line_count": qbo_totals["line_count"],
+                "by_account": qbo_totals["by_account"],
+                "entity_counts": qbo_totals.get("entity_counts", {})},
+    }
+
+
+def _money(cents: int) -> str:
+    return f"{cents / 100:,.2f}"
+
+
+def render(result: dict) -> str:
+    head = {"OK": "OK -- the two sides agree",
+            "NO_DATA": "NO DATA -- nothing on either side; this is not a pass",
+            "DISCREPANCY": "DISCREPANCY"}[result["status"]]
+    out = [f"# {result['month']} -- {head}", "",
+           f"Period {result['period'][0]} .. {result['period'][1]} ({result['tz']})", "",
+           "| bucket | stripe | quickbooks | delta |", "|---|---:|---:|---:|"]
+    for d in result["deltas"]:
+        flag = "" if d["within_tolerance"] else "  **<-**"
+        out.append(f"| {d['bucket']} | {_money(d['stripe_cents'])} | "
+                   f"{_money(d['qbo_cents'])} | {_money(d['delta_cents'])}{flag} |")
+
+    stripe, qbo = result["stripe"], result["qbo"]
+    out += ["", f"Stripe balance transactions: {stripe['txn_count']}  |  "
+                f"QuickBooks {qbo['entity']} lines: {qbo['line_count']} "
+                f"across {qbo['doc_count']} documents"]
+
+    counts = {k: v for k, v in (qbo.get("entity_counts") or {}).items() if v}
+    if counts and not qbo["line_count"]:
+        out += ["", "Nothing was compared, but the period is not empty in QuickBooks. "
+                    "The connector may post a shape this run did not read:",
+                "", "".join(f"- {k}: {'unknown' if v < 0 else v}\n" for k, v in counts.items())]
+
+    if result["unmapped_accounts"]:
+        out += ["", "## Unmapped accounts", "",
+                "Money landed here and the mapping does not say what it is. "
+                "Until each is mapped or explicitly ignored, this month cannot read OK.", ""]
+        out += [f"- `{a}` ({_money(qbo['by_account'][a])})" for a in result["unmapped_accounts"]]
+
+    if result["uncategorised_stripe"]:
+        out += ["", "## Stripe rows with no reporting_category", "",
+                "Summed and shown, never dropped:", ""]
+        out += [f"- `{c}`" for c in result["uncategorised_stripe"]]
+
+    if stripe["by_category"]:
+        out += ["", "## Stripe by reporting_category", "",
+                "| category | gross | fees | net |", "|---|---:|---:|---:|"]
+        for cat in sorted(stripe["by_category"]):
+            g = stripe["by_category"][cat]
+            f = stripe["fees_by_category"].get(cat, 0)
+            out.append(f"| {cat} | {_money(g)} | {_money(f)} | {_money(g - f)} |")
+
+    if qbo["by_account"]:
+        out += ["", "## QuickBooks by account (debit-positive)", "",
+                "| account | signed |", "|---|---:|"]
+        out += [f"| {a} | {_money(v)} |" for a, v in sorted(qbo["by_account"].items())]
+
+    out += ["", "---", "",
+            "Net across all Stripe categories tends to zero once every payout settles; "
+            "a standing balance is money still held at Stripe, not an error.",
+            "",
+            "A timing delta is not automatically a defect. Stripe's balance transactions "
+            "are cash-basis by nature; a connector posting on accrual will legitimately "
+            "disagree at month edges. Persistent deltas in the same direction are the "
+            "signal worth chasing."]
+    return "\n".join(out)
+
+
+def write_reports(result: dict, out_dir: str | Path) -> dict[str, Path]:
+    """Markdown to read, JSON to diff, JSONL to watch a trend build."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    month = result["month"]
+
+    paths = {"markdown": out_dir / f"{month}.md", "json": out_dir / f"{month}.json"}
+    paths["markdown"].write_text(render(result) + "\n")
+    paths["json"].write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+
+    history = out_dir / "history.jsonl"
+    row = {"month": month, "status": result["status"],
+           "deltas": {d["bucket"]: d["delta_cents"] for d in result["deltas"]},
+           "unmapped": result["unmapped_accounts"]}
+    with history.open("a") as fh:
+        fh.write(json.dumps(row, sort_keys=True) + "\n")
+    paths["history"] = history
+    return paths

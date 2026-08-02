@@ -1,0 +1,28 @@
+{
+  "_comment": [
+    "Maps a QuickBooks account name to what it means, so the two sides can be",
+    "compared in one sign convention. Copy to mapping.json and edit.",
+    "",
+    "Buckets:",
+    "  gross    revenue accounts (credit-normal) -- faced against Stripe gross",
+    "  fees     processor fee expense (debit-normal)",
+    "  clearing the Stripe balance / undeposited funds asset (debit-normal)",
+    "  ignore   known and deliberately excluded from the comparison",
+    "",
+    "Names must match QuickBooks exactly. An account that is missing here is",
+    "reported as unmapped and blocks an OK -- that is deliberate. Summing only",
+    "the accounts somebody remembered to configure means the one account nobody",
+    "thought of is exactly the one whose drift never surfaces."
+  ],
+  "accounts": {
+    "Sales": "gross",
+    "Sales of Product Income": "gross",
+    "Services": "gross",
+    "Stripe Fees": "fees",
+    "Merchant Account Fees": "fees",
+    "Stripe Clearing": "clearing",
+    "Undeposited Funds": "clearing",
+    "Sales Tax Payable": "ignore",
+    "Refunds and Allowances": "ignore"
+  }
+}

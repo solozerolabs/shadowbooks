@@ -1,0 +1,133 @@
+# shadowbooks
+
+An independent second opinion on your bookkeeping connector.
+
+It reads Stripe. It reads QuickBooks. It writes to neither. Once a month it
+tells you whether the entries your connector posted match what Stripe actually
+did, and names every difference.
+
+No dependencies. Python 3.11+ and the standard library.
+
+```
+$ python -m shadowbooks --month 2026-07
+
+# 2026-07 -- DISCREPANCY
+
+| bucket | stripe    | quickbooks | delta   |
+|--------|----------:|-----------:|--------:|
+| gross  | 12,480.00 |  12,480.00 |    0.00 |
+| fees   |    421.92 |     398.14 |   23.78 |  **<-**
+| net    | 12,058.08 |  12,081.86 |  -23.78 |
+```
+
+## Why this is read-only
+
+There is exactly one writer per chart of accounts, and it is your connector.
+
+This started as a script that posted its own summary journal entry, as the
+cheap alternative to paying for one. That was wrong twice over. An adversarial
+review returned thirteen findings against its money math -- enumerating balance
+transaction types, attributing products through invoice lookups, splitting out
+collected tax, inventing an idempotency key -- which is a connector, rebuilt
+worse. And a second writer does not hedge the risk of the first: both credit
+the same revenue account, so a $100 month reports as $200, and nobody finds out
+until they reconcile by hand.
+
+So it reads, and its value comes from being the only thing in the loop with no
+stake in the answer. When the two sides disagree, the number derived from
+Stripe is the one to trust.
+
+`qbo.py` routes every Intuit call through a single function that will only hit
+the read-only query endpoint. Read-only is a property of the module, not a
+promise in a docstring.
+
+## Setup
+
+```bash
+git clone https://github.com/YOU/shadowbooks && cd shadowbooks
+cp mapping.example.json mapping.json   # then edit to match your account names
+```
+
+Environment:
+
+| variable | what |
+|---|---|
+| `STRIPE_API_KEY` | restricted key, read access to balance transactions |
+| `QBO_REALM_ID` | QuickBooks company id |
+| `QBO_ACCESS_TOKEN` | current access token (expires hourly; refresh before a run) |
+
+A restricted Stripe key with read scope is enough. Don't give it a live secret
+key -- nothing here needs write access, so nothing here should hold it.
+
+```bash
+python -m shadowbooks                    # last complete month
+python -m shadowbooks --month 2026-07
+python -m shadowbooks --tolerance 5      # allow a 5c rounding delta per bucket
+python -m shadowbooks --self-test        # no network, no credentials
+```
+
+Exit codes suit a cron job: `0` agreed, `2` discrepancy, `3` nothing to
+compare, `1` the run failed.
+
+Reports land in `ledger/` -- markdown to read, JSON to diff, and
+`history.jsonl` so a slow drift shows up as a trend instead of a surprise. That
+directory is gitignored, because it contains your revenue.
+
+## What a difference actually means
+
+Not every delta is a defect.
+
+**Timing.** Stripe balance transactions are cash-basis by nature. A connector
+posting on accrual will legitimately disagree at month edges, and that
+disagreement should reverse next month. A delta in the same direction three
+months running is the one worth chasing.
+
+**Fees.** The most common real finding. Connectors that derive fees from charge
+objects rather than balance transactions miss fee adjustments and Radar
+charges.
+
+**Timezone.** Books here are bounded in the timezone you name, not UTC. A
+connector bounding in UTC moves every charge after 5pm Pacific on the last day
+of the month into the next one -- month after month, in both directions, mostly
+cancelling out and occasionally not.
+
+## What it deliberately will not do
+
+**It will not call a match on empty inputs.** A month with no Stripe activity
+and no posted entries agrees perfectly and proves nothing. That reports as
+`NO_DATA`, never `OK`. A green light earned by having nothing to check is the
+most expensive kind of false confidence.
+
+**It will not ignore an account it wasn't told about.** Money in an unmapped
+account is named in the report and blocks `OK`. Summing only the accounts
+somebody remembered to configure means the account nobody thought of is exactly
+the one whose drift never surfaces.
+
+**It will not guess what your connector posts.** It compares `JournalEntry`
+documents by default. If yours posts sales receipts or deposits, pass
+`--entity`. Either way the report prints how many of each transaction type sit
+in the period, so a zero on the compared side can be told apart from a zero in
+the books.
+
+## Tests
+
+```bash
+python -m shadowbooks --self-test
+```
+
+No network, no credentials, no framework. Every assertion was written by
+breaking the thing it covers and checking it went red first -- a test that
+passes against the bug is decoration.
+
+## Limitations
+
+- Stripe and QuickBooks only.
+- One currency. A multi-currency account will sum presentment amounts that
+  don't belong together.
+- Compares one transaction type per run.
+- Account matching is by name. Rename an account in QuickBooks and it becomes
+  unmapped -- loudly, which is the intended failure mode.
+
+## License
+
+MIT.
