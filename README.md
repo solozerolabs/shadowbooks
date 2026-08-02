@@ -82,6 +82,12 @@ posting on accrual will legitimately disagree at month edges, and that
 disagreement should reverse next month. A delta in the same direction three
 months running is the one worth chasing.
 
+**Payouts are not revenue.** Stripe reports a payout as a negative balance
+transaction. They are excluded from `gross` and folded into the balance change
+that faces your clearing account -- otherwise every month money actually landed
+in the bank reports a discrepancy the exact size of the payout. The bank account
+on the far side of the payout belongs in `ignore`.
+
 **Fees.** The most common real finding. Connectors that derive fees from charge
 objects rather than balance transactions miss fee adjustments and Radar
 charges.
