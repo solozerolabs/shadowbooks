@@ -17,7 +17,8 @@ $ python -m shadowbooks --month 2026-07
 |--------|----------:|-----------:|--------:|
 | gross  | 12,480.00 |  12,480.00 |    0.00 |
 | fees   |    421.92 |     398.14 |   23.78 |  **<-**
-| clearing | 12,058.08 | 12,081.86 |  -23.78 |
+| clearing |   458.08 |     481.86 |  -23.78 |
+| payouts | 11,600.00 | 11,600.00 |    0.00 |
 ```
 
 ## Why this is read-only
@@ -86,7 +87,18 @@ months running is the one worth chasing.
 transaction. They are excluded from `gross` and folded into the balance change
 that faces your clearing account -- otherwise every month money actually landed
 in the bank reports a discrepancy the exact size of the payout. The bank account
-on the far side of the payout belongs in `ignore`.
+on the far side belongs in the `payouts` bucket, which checks the deposit leg:
+clearing verifies what left Stripe, `payouts` verifies the same money actually
+arrived. With the bank account in `ignore` -- how earlier versions advised --
+a connector writing the wrong deposit amount read as a clean month.
+
+**Tax is a scheduled false positive.** The month your processor starts
+collecting tax, it rides inside the charge, so Stripe-side gross includes it --
+while a connector correctly credits it to a tax-liability account, posting
+revenue net of tax. From that month on, `gross` reports a discrepancy of
+exactly the tax collected, forever. The fix is one mapping line: move the tax
+liability account from `ignore` into `gross`. It is credit-normal, so it sums
+with revenue to face Stripe's tax-inclusive gross.
 
 **Payments collected outside the processor.** A connector reading invoices sees
 revenue that a connector reading balance transactions cannot -- an invoice paid
