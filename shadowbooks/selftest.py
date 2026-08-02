@@ -294,6 +294,46 @@ def _mapping_file() -> None:
             raise AssertionError("an empty mapping maps nothing and must be rejected")
 
 
+def _drift() -> None:
+    # A delta that reverses next month is timing. One that holds direction two
+    # months running is the finding the README told the reader to chase by
+    # hand; this makes the report do the chasing.
+    def result_with(month: str, deltas: dict) -> dict:
+        return {"month": month,
+                "deltas": [{"bucket": b, "delta_cents": c} for b, c in deltas.items()]}
+
+    history = [{"month": "2026-05", "status": "DISCREPANCY",
+                "deltas": {"gross": 0, "fees": -2378, "clearing": 2378}}]
+
+    # Same bucket, same direction, adjacent months: flagged.
+    warned = cmp.drift_warnings(history, result_with("2026-06", {"fees": -1900}))
+    assert len(warned) == 1 and "fees" in warned[0], warned
+
+    # A delta that REVERSED is timing doing what timing does: silence.
+    assert cmp.drift_warnings(history, result_with("2026-06", {"fees": 1900})) == []
+
+    # A gap between months proves nothing about persistence: silence.
+    assert cmp.drift_warnings(history, result_with("2026-08", {"fees": -1900})) == []
+
+    # December-to-January crosses a year boundary and is still adjacent.
+    dec = [{"month": "2026-12", "status": "DISCREPANCY", "deltas": {"gross": 500}}]
+    assert len(cmp.drift_warnings(dec, result_with("2027-01", {"gross": 300}))) == 1
+
+    # A re-run supersedes: the month's LAST row is its verdict, so a
+    # discrepancy that a re-run cleared (the in-flight-sync false positive,
+    # which happened on the first real run here) must not count as drift.
+    rerun = history + [{"month": "2026-05", "status": "OK",
+                        "deltas": {"gross": 0, "fees": 0, "clearing": 0}}]
+    assert cmp.drift_warnings(rerun, result_with("2026-06", {"fees": -1900})) == []
+
+    # A bucket the old history never recorded (payouts predates it): silence,
+    # not a KeyError.
+    assert cmp.drift_warnings(history, result_with("2026-06", {"payouts": -1900})) == []
+
+    # No history at all -- the first month ever run: silence.
+    assert cmp.drift_warnings([], result_with("2026-06", {"fees": -1900})) == []
+
+
 def _reports() -> None:
     stripe_side = stripe.summarise_rows(
         [{"reporting_category": "charge", "amount": 100000, "fee": 3200}], "2026-05")
@@ -307,6 +347,20 @@ def _reports() -> None:
         cmp.write_reports(result, tmp)  # a second run appends rather than truncates
         assert len(paths["history"].read_text().strip().splitlines()) == 2
 
+    # Drift must reach the READER, not just the return value. A mutation probe
+    # that cut the markdown wiring stayed green against the _drift tests above,
+    # because they only ever called drift_warnings directly.
+    with tempfile.TemporaryDirectory() as tmp:
+        june = cmp.compare(stripe.summarise_rows(
+            [{"reporting_category": "charge", "amount": 100000, "fee": 3200}], "2026-06"),
+            _books(99999, 3200), MAPPING)
+        Path(tmp, "history.jsonl").write_text(json.dumps(
+            {"month": "2026-05", "status": "DISCREPANCY",
+             "deltas": {"gross": 1, "fees": 0, "clearing": -1, "payouts": 0}}) + "\n")
+        drifted = cmp.write_reports(june, tmp)["markdown"].read_text()
+        assert "Persistent drift" in drifted and "`gross`" in drifted, \
+            "a two-month same-direction delta must be named in the report"
+
     # Rendering must survive an empty month rather than dividing by zero widths.
     blank = cmp.compare(stripe.summarise_rows([], "2026-05"),
                         {"entity": "JournalEntry", "doc_count": 0, "line_count": 0,
@@ -316,7 +370,7 @@ def _reports() -> None:
 
 def run() -> int:
     for check in (_month_maths, _stripe_side, _qbo_side, _comparison,
-                  _mapping_file, _reports):
+                  _mapping_file, _drift, _reports):
         check()
     print("self-test OK")
     return 0

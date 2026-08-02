@@ -181,21 +181,61 @@ def render(result: dict) -> str:
     return "\n".join(out)
 
 
+def _prev_month(month: str) -> str:
+    year, mon = (int(x) for x in month.split("-"))
+    return f"{year - (mon == 1):04d}-{mon - 1 or 12:02d}"
+
+
+def drift_warnings(history_rows: list[dict], result: dict) -> list[str]:
+    """Name the deltas that held direction across adjacent months.
+
+    The README's guidance -- a delta that reverses is timing, a delta that
+    persists is real -- was prose, and prose has no oracle. This executes it.
+
+    Each month's LAST history row is its verdict: the in-flight-sync false
+    positive reads as a discrepancy that a re-run clears, and counting the
+    superseded row would flag drift that a human already ruled out.
+    """
+    latest: dict[str, dict] = {}
+    for row in history_rows:
+        latest[row["month"]] = row
+    prev = latest.get(_prev_month(result["month"]))
+    if prev is None:  # a gap proves nothing about persistence
+        return []
+    out = []
+    for d in result["deltas"]:
+        now = d["delta_cents"]
+        before = prev["deltas"].get(d["bucket"], 0)
+        if now and before and (now > 0) == (before > 0):
+            out.append(f"`{d['bucket']}`: {_money(before)} last month, {_money(now)} now -- "
+                       "same direction two months running. This is not month-edge timing; "
+                       "timing reverses.")
+    return out
+
+
 def write_reports(result: dict, out_dir: str | Path) -> dict[str, Path]:
     """Markdown to read, JSON to diff, JSONL to watch a trend build."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     month = result["month"]
 
+    history_path = out_dir / "history.jsonl"
+    prior = [json.loads(line) for line in
+             history_path.read_text().splitlines()] if history_path.exists() else []
+    drift = drift_warnings(prior, result)
+
+    body = render(result)
+    if drift:
+        body += "\n\n## Persistent drift\n\n" + "\n".join(f"- {w}" for w in drift)
+
     paths = {"markdown": out_dir / f"{month}.md", "json": out_dir / f"{month}.json"}
-    paths["markdown"].write_text(render(result) + "\n")
+    paths["markdown"].write_text(body + "\n")
     paths["json"].write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
 
-    history = out_dir / "history.jsonl"
     row = {"month": month, "status": result["status"],
            "deltas": {d["bucket"]: d["delta_cents"] for d in result["deltas"]},
            "unmapped": result["unmapped_accounts"]}
-    with history.open("a") as fh:
+    with history_path.open("a") as fh:
         fh.write(json.dumps(row, sort_keys=True) + "\n")
-    paths["history"] = history
+    paths["history"] = history_path
     return paths

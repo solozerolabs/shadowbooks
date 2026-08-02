@@ -80,8 +80,11 @@ Not every delta is a defect.
 
 **Timing.** Stripe balance transactions are cash-basis by nature. A connector
 posting on accrual will legitimately disagree at month edges, and that
-disagreement should reverse next month. A delta in the same direction three
-months running is the one worth chasing.
+disagreement should reverse next month. A delta that holds direction across
+adjacent months is the one worth chasing -- and the report chases it for you:
+a **Persistent drift** section names any bucket whose delta kept its sign two
+months running, judged against the last history row per month so a re-run that
+cleared a false positive doesn't count as drift.
 
 **Payouts are not revenue.** Stripe reports a payout as a negative balance
 transaction. They are excluded from `gross` and folded into the balance change
