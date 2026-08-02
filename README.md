@@ -17,7 +17,7 @@ $ python -m shadowbooks --month 2026-07
 |--------|----------:|-----------:|--------:|
 | gross  | 12,480.00 |  12,480.00 |    0.00 |
 | fees   |    421.92 |     398.14 |   23.78 |  **<-**
-| net    | 12,058.08 |  12,081.86 |  -23.78 |
+| clearing | 12,058.08 | 12,081.86 |  -23.78 |
 ```
 
 ## Why this is read-only
@@ -133,6 +133,8 @@ passes against the bug is decoration.
 - Compares one transaction type per run.
 - Account matching is by name. Rename an account in QuickBooks and it becomes
   unmapped -- loudly, which is the intended failure mode.
+- Two accounts sharing a name are summed together. QuickBooks permits duplicate
+  names across parents; this cannot tell them apart.
 
 ## License
 
