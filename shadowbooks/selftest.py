@@ -294,6 +294,101 @@ def _mapping_file() -> None:
             raise AssertionError("an empty mapping maps nothing and must be rejected")
 
 
+def _writer() -> None:
+    from . import writer as wr
+
+    w = {"gross": "Sales", "fees": "Stripe Fees",
+         "clearing": "Stripe Clearing", "payouts": "Mercury Checking"}
+    summary = stripe.summarise_rows(
+        [{"reporting_category": "charge", "amount": 100000, "fee": 3200},
+         {"reporting_category": "payout", "amount": -96800, "fee": 0}], "2026-05")
+    entries = wr.build_entries(summary, w)
+
+    # Period identity is deterministic and fits QBO's 21-char DocNumber.
+    assert [e["DocNumber"] for e in entries] == ["SBK-202605-SALES", "SBK-202605-PAYOUT"]
+    assert all(len(e["DocNumber"]) <= 21 for e in entries)
+    assert all(e["TxnDate"] == "2026-05-31" for e in entries)
+
+    # Every entry balances: a JE whose debits and credits disagree is not
+    # bookkeeping, it is corruption with a DocNumber.
+    for e in entries:
+        signed = sum(qbo.to_cents(ln["Amount"])
+                     * (1 if ln["JournalEntryLineDetail"]["PostingType"] == "Debit" else -1)
+                     for ln in e["Line"])
+        assert signed == 0, (e["DocNumber"], signed)
+
+    # THE ACCEPTANCE HARNESS. The writer's output, fed through the checker,
+    # must read OK with zero delta in every bucket. This is the whole design:
+    # the auditor existed before the bookkeeper, and the bookkeeper does not
+    # ship a month the auditor would flag.
+    totals, lines = qbo.totals_from_docs(entries)
+    booked = {"entity": "JournalEntry", "doc_count": len(entries), "line_count": lines,
+              "by_account": totals, "period_start": "2026-05-01", "period_end": "2026-05-31"}
+    verdict = cmp.compare(summary, booked, {**MAPPING, "Mercury Checking": "payouts"})
+    assert verdict["status"] == "OK", verdict["deltas"]
+    assert all(d["delta_cents"] == 0 for d in verdict["deltas"]), verdict["deltas"]
+
+    # A month with nothing paid out posts no payout entry.
+    quiet = stripe.summarise_rows(
+        [{"reporting_category": "charge", "amount": 100000, "fee": 3200}], "2026-05")
+    assert [e["DocNumber"] for e in wr.build_entries(quiet, w)] == ["SBK-202605-SALES"]
+
+    # A net topup month flips the payout legs rather than posting a negative.
+    topped = stripe.summarise_rows(
+        [{"reporting_category": "charge", "amount": 100000, "fee": 3200},
+         {"reporting_category": "topup", "amount": 50000, "fee": 0}], "2026-05")
+    totals_t, lines_t = qbo.totals_from_docs(wr.build_entries(topped, w))
+    booked_t = {"entity": "JournalEntry", "doc_count": 2, "line_count": lines_t,
+                "by_account": totals_t, "period_start": "2026-05-01",
+                "period_end": "2026-05-31"}
+    flipped = cmp.compare(topped, booked_t, {**MAPPING, "Mercury Checking": "payouts"})
+    assert flipped["status"] == "OK", flipped["deltas"]
+
+    # Refunds exceeding sales is a shape this writer refuses to guess at.
+    refundy = stripe.summarise_rows(
+        [{"reporting_category": "refund", "amount": -5000, "fee": 0}], "2026-05")
+    try:
+        wr.build_entries(refundy, w)
+    except wr.WriterError:
+        pass
+    else:
+        raise AssertionError("a negative-gross month must be refused, not posted")
+
+    # Idempotency: an entry whose DocNumber already exists is not re-posted.
+    assert wr.missing_entries(entries, {"SBK-202605-SALES"}) == [entries[1]]
+    assert wr.missing_entries(entries, set()) == entries
+
+    # THE ONE-WRITER RULE, as code. Foreign entries in the period mean another
+    # writer is active on this chart of accounts, and a second writer does not
+    # hedge the first -- it doubles the books.
+    docs = [{"DocNumber": "BKStrSale050126usdVgb"}, {"DocNumber": "SBK-202605-SALES"}, {}]
+    assert wr.foreign_docnums(docs) == ["(no DocNumber)", "BKStrSale050126usdVgb"]
+
+    # The writer must satisfy its own checker BY CONFIGURATION: an account it
+    # posts to must carry the same bucket in the checker's mapping, or the
+    # tool would flag its own entries every month.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "m.json"
+        path.write_text(json.dumps({
+            "accounts": {"Sales": "gross", "Stripe Fees": "fees",
+                         "Stripe Clearing": "clearing", "Mercury Checking": "ignore"},
+            "writer": w}))
+        try:
+            wr.load_writer_accounts(path)
+        except wr.WriterError as exc:
+            assert "Mercury Checking" in str(exc)
+        else:
+            raise AssertionError("a writer/checker bucket mismatch must be rejected")
+
+        path.write_text(json.dumps({"accounts": {"Sales": "gross"}}))
+        try:
+            wr.load_writer_accounts(path)
+        except wr.WriterError:
+            pass
+        else:
+            raise AssertionError("a mapping with no writer block cannot post")
+
+
 def _drift() -> None:
     # A delta that reverses next month is timing. One that holds direction two
     # months running is the finding the README told the reader to chase by
@@ -370,7 +465,7 @@ def _reports() -> None:
 
 def run() -> int:
     for check in (_month_maths, _stripe_side, _qbo_side, _comparison,
-                  _mapping_file, _drift, _reports):
+                  _mapping_file, _writer, _drift, _reports):
         check()
     print("self-test OK")
     return 0

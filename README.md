@@ -1,10 +1,14 @@
 # shadowbooks
 
-An independent second opinion on your bookkeeping connector.
+An independent second opinion on your bookkeeping connector -- and, when you
+are ready to fire the connector, a writer that must satisfy that second
+opinion before it posts a cent.
 
-It reads Stripe. It reads QuickBooks. It writes to neither. Once a month it
-tells you whether the entries your connector posted match what Stripe actually
-did, and names every difference.
+The checker reads Stripe, reads QuickBooks, and writes to neither. Once a
+month it tells you whether the entries your connector posted match what Stripe
+actually did, and names every difference. The writer is a separate, optional
+module that posts the same summary entries a connector would -- guarded by the
+checker on both sides of every post.
 
 No dependencies. Python 3.11+ and the standard library.
 
@@ -21,9 +25,11 @@ $ python -m shadowbooks --month 2026-07
 | payouts | 11,600.00 | 11,600.00 |    0.00 |
 ```
 
-## Why this is read-only
+## Why the checker is read-only
 
-There is exactly one writer per chart of accounts, and it is your connector.
+There is exactly one writer per chart of accounts. Today that is probably
+your connector; if you use the writer below, it becomes the writer -- but it
+is never both, and the checker is never either.
 
 This started as a script that posted its own summary journal entry, as the
 cheap alternative to paying for one. That was wrong twice over. An adversarial
@@ -142,6 +148,46 @@ documents by default. If yours posts sales receipts or deposits, pass
 `--entity`. Either way the report prints how many of each transaction type sit
 in the period, so a zero on the compared side can be told apart from a zero in
 the books.
+
+## The writer
+
+```bash
+python -m shadowbooks.writer --month 2026-05          # dry run: draft + checker verdict
+python -m shadowbooks.writer --month 2026-05 --post   # actually post
+```
+
+Posts the month as two summary journal entries -- sales (credit revenue, debit
+fees, debit clearing) and payout (credit clearing, debit bank) -- the same
+shape a connector posts. It exists to **replace** your connector, never to run
+beside it. Four guards, all of which have to pass:
+
+1. **The draft faces the checker first.** Entries are built, run through the
+   same comparison the monthly check uses, and refused unless every bucket
+   reads zero. A writer that ships a month its own auditor would flag has no
+   business posting it.
+2. **One writer per chart of accounts, enforced.** Before posting, the period
+   is read; any journal entry the writer did not write itself means another
+   writer is active, and it refuses -- naming the foreign entries. This
+   refusal has been exercised against a live company with a commercial
+   connector attached.
+3. **Idempotent by period identity.** DocNumbers are deterministic per month
+   (`SBK-YYYYMM-SALES`, `SBK-YYYYMM-PAYOUT`); an entry already in the books is
+   skipped, never re-posted. Run it twice, get one month.
+4. **The auditor gets the last word.** After posting, the REAL books are
+   re-read and compared; the exit code is the checker's verdict, not the
+   writer's optimism.
+
+Configuration is a `writer` object in `mapping.json` naming one account per
+bucket -- each must carry the same bucket in `accounts`, validated before
+anything posts. Migrating off a connector: point `QBO_REALM_ID` at a sandbox
+company first, run both in parallel for a full month, and let the checker
+referee. A refunds-heavier-than-sales month is refused rather than guessed at;
+post that one by hand.
+
+The checker's independence survives the writer: `qbo.py` is still the only
+module the checker trusts and still cannot write. The writer lives in
+`writer.py`, does not share the checker's exit to Intuit, and needs a token
+with write scope only when you actually `--post`.
 
 ## Tests
 

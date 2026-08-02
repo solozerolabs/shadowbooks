@@ -13,7 +13,12 @@
     "Names must match QuickBooks exactly. An account that is missing here is",
     "reported as unmapped and blocks an OK -- that is deliberate. Summing only",
     "the accounts somebody remembered to configure means the one account nobody",
-    "thought of is exactly the one whose drift never surfaces."
+    "thought of is exactly the one whose drift never surfaces.",
+    "",
+    "The optional 'writer' object names ONE account per bucket for",
+    "`python -m shadowbooks.writer`. Each must appear in 'accounts' with the",
+    "same bucket -- the writer must satisfy its own checker, and that is",
+    "validated before anything posts."
   ],
   "accounts": {
     "Sales": "gross",
@@ -26,5 +31,11 @@
     "Sales Tax Payable": "ignore",
     "Refunds and Allowances": "ignore",
     "Mercury Checking": "payouts"
+  },
+  "writer": {
+    "gross": "Sales",
+    "fees": "Stripe Fees",
+    "clearing": "Stripe Clearing",
+    "payouts": "Mercury Checking"
   }
 }
