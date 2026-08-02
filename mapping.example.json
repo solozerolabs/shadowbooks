@@ -7,6 +7,7 @@
     "  gross    revenue accounts (credit-normal) -- faced against Stripe gross",
     "  fees     processor fee expense (debit-normal)",
     "  clearing the Stripe balance / undeposited funds asset (debit-normal)",
+    "  payouts  the bank account payouts land in / loan a paydown services (debit-normal)",
     "  ignore   known and deliberately excluded from the comparison",
     "",
     "Names must match QuickBooks exactly. An account that is missing here is",
@@ -23,6 +24,7 @@
     "Stripe Clearing": "clearing",
     "Undeposited Funds": "clearing",
     "Sales Tax Payable": "ignore",
-    "Refunds and Allowances": "ignore"
+    "Refunds and Allowances": "ignore",
+    "Mercury Checking": "payouts"
   }
 }

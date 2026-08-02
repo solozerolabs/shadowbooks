@@ -152,13 +152,13 @@ def _comparison() -> None:
     for gross_c, fees_c, expect in [(100000, 3300, "fees"), (100000, 3200, None)]:
         got = cmp.compare(stripe_side, _books(gross_c, fees_c), MAPPING)
         by = {d["bucket"]: d["delta_cents"] for d in got["deltas"]}
-        assert set(by) == {"gross", "fees", "clearing"}, by
+        assert set(by) == {"gross", "fees", "clearing", "payouts"}, by
         if expect == "fees":
             assert by["fees"] == -100, by      # books overstate the fee by $1
             assert by["clearing"] == 100, by   # and understate the balance by the same
             assert got["status"] == "DISCREPANCY"
         else:
-            assert by == {"gross": 0, "fees": 0, "clearing": 0}, by
+            assert by == {"gross": 0, "fees": 0, "clearing": 0, "payouts": 0}, by
 
     # A fee-only error must be caught even though gross agrees exactly.
     fee_only = cmp.compare(stripe_side, _books(100000, 4000), MAPPING)
@@ -221,15 +221,37 @@ def _comparison() -> None:
                   "by_account": {"Sales": -100000, "Stripe Fees": 3200,
                                  "Stripe Clearing": 0,     # filled then drained
                                  "Mercury Checking": 96800}}
-    mapping = {**MAPPING, "Mercury Checking": "ignore"}
+    mapping = {**MAPPING, "Mercury Checking": "payouts"}
     settled = cmp.compare(paid_out, real_books, mapping)
     assert settled["status"] == "OK", settled["deltas"]
     assert {d["bucket"]: d["delta_cents"] for d in settled["deltas"]} == \
-        {"gross": 0, "fees": 0, "clearing": 0}
+        {"gross": 0, "fees": 0, "clearing": 0, "payouts": 0}
 
     # And a payout the books never recorded still shows up.
-    lost = {**real_books, "by_account": {**real_books["by_account"], "Stripe Clearing": 96800}}
+    lost = {**real_books, "by_account": {**real_books["by_account"], "Stripe Clearing": 96800,
+                                         "Mercury Checking": 0}}
     assert cmp.compare(paid_out, lost, mapping)["status"] == "DISCREPANCY"
+
+    # THE BANK LEG. Before the payouts bucket, the deposit side of a payout was
+    # mapped to ignore and therefore invisible: books writing the WRONG amount
+    # into the bank account read as a clean month, because clearing only checks
+    # what left Stripe, never what arrived. This is the hole the bucket closes.
+    short_deposit = {**real_books,
+                     "by_account": {**real_books["by_account"], "Mercury Checking": 90000}}
+    shorted = cmp.compare(paid_out, short_deposit, mapping)
+    assert shorted["status"] == "DISCREPANCY", "a wrong bank deposit must not read OK"
+    assert [d for d in shorted["deltas"] if d["bucket"] == "payouts"][0]["delta_cents"] == 6800
+
+    # The stripe side faces movement with ONE sign flip: a payout drains the
+    # balance (negative), and lands in the bank as a debit (positive).
+    ok_payouts = [d for d in settled["deltas"] if d["bucket"] == "payouts"][0]
+    assert ok_payouts["stripe_cents"] == 96800, "movement must be flipped to face the bank debit"
+
+    # A bank account still mapped to ignore keeps the old blindness -- the
+    # payouts bucket then reads 96,800 against nothing, which is the report
+    # telling you the mapping predates the bucket rather than staying silent.
+    legacy = cmp.compare(paid_out, real_books, {**MAPPING, "Mercury Checking": "ignore"})
+    assert legacy["status"] == "DISCREPANCY", "an unmapped bank leg must surface, not vanish"
 
     # THE IMPORTANT ONE. Two empty sides agree perfectly and prove nothing.
     nothing = {"entity": "JournalEntry", "doc_count": 0, "line_count": 0,

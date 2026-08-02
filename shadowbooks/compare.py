@@ -21,8 +21,10 @@ from pathlib import Path
 #   gross    -- revenue accounts, credit-normal
 #   fees     -- processor fee expense, debit-normal
 #   clearing -- the Stripe balance/undeposited-funds asset, debit-normal
-#   ignore   -- known and deliberately excluded (tax liability, transfers out)
-BUCKETS = ("gross", "fees", "clearing", "ignore")
+#   payouts  -- the far side of balance movement: the bank account a payout
+#               lands in, the loan a paydown services. Debit-normal.
+#   ignore   -- known and deliberately excluded (tax liability)
+BUCKETS = ("gross", "fees", "clearing", "payouts", "ignore")
 
 
 class MappingError(ValueError):
@@ -71,6 +73,16 @@ def compare(stripe_summary: dict, qbo_totals: dict, mapping: dict[str, str],
         # Comparing it against the latter reports a false discrepancy the exact
         # size of the month's payouts, every month money actually landed.
         ("clearing", stripe_summary["balance_change"], buckets["clearing"]),
+        # The bank leg. Clearing checks what LEFT Stripe; this checks what
+        # ARRIVED. With the bank account in ignore, books writing the wrong
+        # deposit amount read as a clean month -- exactly the half of the payout
+        # nobody was watching. Movement is negative when money drains, and it
+        # lands in the bank as a debit, so one flip here and nowhere else.
+        #
+        # This only stays honest because account_totals reads the CONNECTOR's
+        # entity, not the whole bank ledger: a bank-feed expense hitting the
+        # same account posts as Purchase, never as the connector's JournalEntry.
+        ("payouts", -stripe_summary["total_movement"], buckets["payouts"]),
     ]
     deltas = [
         {"bucket": name, "stripe_cents": s, "qbo_cents": q, "delta_cents": s - q,
