@@ -129,6 +129,47 @@ def _comparison() -> None:
     assert cmp.compare(stripe_side, _books(99999, 3200), MAPPING,
                        tolerance_cents=1)["status"] == "OK"
 
+    # Every bucket is checked, and each is pinned by value. Asserting only the
+    # overall status let two mutants live: one that stopped comparing fees and
+    # one that stopped comparing net both kept the suite green, because gross
+    # alone was enough to fail the cases above.
+    for gross_c, fees_c, expect in [(100000, 3300, "fees"), (100000, 3200, None)]:
+        got = cmp.compare(stripe_side, _books(gross_c, fees_c), MAPPING)
+        by = {d["bucket"]: d["delta_cents"] for d in got["deltas"]}
+        assert set(by) == {"gross", "fees", "net"}, by
+        if expect == "fees":
+            assert by["fees"] == -100, by      # books overstate the fee by $1
+            assert by["net"] == 100, by        # and understate net by the same
+            assert got["status"] == "DISCREPANCY"
+        else:
+            assert by == {"gross": 0, "fees": 0, "net": 0}, by
+
+    # A fee-only error must be caught even though gross agrees exactly.
+    fee_only = cmp.compare(stripe_side, _books(100000, 4000), MAPPING)
+    assert fee_only["status"] == "DISCREPANCY"
+    assert [d for d in fee_only["deltas"] if d["bucket"] == "gross"][0]["delta_cents"] == 0
+
+    # BOTH directions, and the overstatement is the one that matters. A
+    # tolerance compared without abs() lets every negative delta through, so
+    # books reporting MORE revenue than Stripe collected would read as OK --
+    # precisely the damage a second writer does. A mutation probe found this
+    # hole; the original test only ever under-reported.
+    over = cmp.compare(stripe_side, _books(100500, 3200), MAPPING)
+    over_gross = [d for d in over["deltas"] if d["bucket"] == "gross"][0]
+    assert over["status"] == "DISCREPANCY"
+    assert over_gross["delta_cents"] == -500
+    assert not over_gross["within_tolerance"], "an overstatement must not pass tolerance"
+
+    # The same thing at full size: a doubled month, the signature of two
+    # writers on one chart of accounts.
+    assert cmp.compare(stripe_side, _books(200000, 6400), MAPPING)["status"] == "DISCREPANCY"
+
+    # Tolerance is symmetric or it is not a tolerance.
+    assert cmp.compare(stripe_side, _books(100001, 3200), MAPPING,
+                       tolerance_cents=1)["status"] == "OK"
+    assert cmp.compare(stripe_side, _books(100002, 3200), MAPPING,
+                       tolerance_cents=1)["status"] == "DISCREPANCY"
+
     # Money in an account nobody mapped blocks OK and gets named.
     stray = _books(100000, 3200)
     stray["by_account"]["Some New Account"] = 4200
