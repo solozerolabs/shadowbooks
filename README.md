@@ -88,6 +88,12 @@ that faces your clearing account -- otherwise every month money actually landed
 in the bank reports a discrepancy the exact size of the payout. The bank account
 on the far side of the payout belongs in `ignore`.
 
+**Payments collected outside the processor.** A connector reading invoices sees
+revenue that a connector reading balance transactions cannot -- an invoice paid
+by wire or check moves no money through Stripe. Leave the suspense account it
+lands in unmapped; the report then names the account and the amount, which is
+the diagnosis. Mapping it to `ignore` hides half of it.
+
 **Fees.** The most common real finding. Connectors that derive fees from charge
 objects rather than balance transactions miss fee adjustments and Radar
 charges.
