@@ -192,10 +192,21 @@ def _comparison() -> None:
     assert odd["status"] == "DISCREPANCY", "an unclassified Stripe row is not a clean month"
 
     # THE IMPORTANT ONE. Two empty sides agree perfectly and prove nothing.
-    empty = cmp.compare(stripe.summarise_rows([], "2026-05"),
-                        {"entity": "JournalEntry", "doc_count": 0, "line_count": 0,
-                         "by_account": {}, "period_start": "", "period_end": ""}, MAPPING)
+    nothing = {"entity": "JournalEntry", "doc_count": 0, "line_count": 0,
+               "by_account": {}, "period_start": "", "period_end": ""}
+    empty = cmp.compare(stripe.summarise_rows([], "2026-05"), nothing, MAPPING)
     assert empty["status"] == "NO_DATA", "nothing-vs-nothing must never report OK"
+
+    # One-sided, which is what a wrongly-guessed entity type looks like: Stripe
+    # moved money and the compared side read nothing. This must NOT collapse
+    # into NO_DATA -- the books being silent about a real month is the finding.
+    one_sided = cmp.compare(stripe_side, nothing, MAPPING)
+    assert one_sided["status"] == "DISCREPANCY", "a silent ledger for a real month is a finding"
+    assert [d for d in one_sided["deltas"] if d["bucket"] == "gross"][0]["delta_cents"] == 100000
+
+    # And the reverse: books posted a month Stripe knows nothing about.
+    ghost = cmp.compare(stripe.summarise_rows([], "2026-05"), _books(100000, 3200), MAPPING)
+    assert ghost["status"] == "DISCREPANCY", "entries with no Stripe activity behind them"
 
 
 def _mapping_file() -> None:
