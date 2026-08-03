@@ -8,3 +8,6 @@ __pycache__/
 venv/
 *.egg-info/
 .DS_Store
+
+# Your categorisation policy is yours; the example is the shipped one.
+policy.md

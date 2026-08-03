@@ -294,6 +294,99 @@ def _mapping_file() -> None:
             raise AssertionError("an empty mapping maps nothing and must be rejected")
 
 
+def _mercury() -> None:
+    from . import mercury as mc
+
+    # Only settled money reconciles: pending, failed, cancelled are listed,
+    # never matched -- a pending $25k transfer is not in any ledger yet.
+    txns = [
+        {"status": "sent", "postedAt": "2026-05-10T17:00:00Z", "amount": -100.0,
+         "counterpartyName": "Fly.io", "mercuryCategory": "Software",
+         "generalLedgerCodeName": None, "kind": "externalTransfer"},
+        {"status": "pending", "postedAt": None, "amount": 25000.0,
+         "counterpartyName": "Bank of America", "mercuryCategory": None,
+         "generalLedgerCodeName": None, "kind": "externalTransfer"},
+        # 2026-06-01T02:00Z is still May 31 in Los Angeles -- the same
+        # boundary the stripe side already defends.
+        {"status": "sent", "postedAt": "2026-06-01T02:00:00Z", "amount": -50.0,
+         "counterpartyName": "Anthropic", "mercuryCategory": "Software",
+         "generalLedgerCodeName": None, "kind": "cardTransaction"},
+    ]
+    settled, pending = mc.split_settled(txns, "2026-05")
+    assert [t["counterpartyName"] for t in settled] == ["Fly.io", "Anthropic"], settled
+    assert len(pending) == 1 and pending[0]["amount"] == 25000.0
+
+    # QBO register extraction: Purchases are money out, Deposits money in,
+    # and only rows on the named bank account count.
+    purchases = [{"TxnDate": "2026-05-10", "TotalAmt": 100.0,
+                  "AccountRef": {"name": "Mercury Checking 7227"},
+                  "EntityRef": {"name": "Fly.io"},
+                  "Line": [{"AccountBasedExpenseLineDetail":
+                            {"AccountRef": {"name": "Hosting"}}}]},
+                 {"TxnDate": "2026-05-11", "TotalAmt": 60.0,
+                  "AccountRef": {"name": "Some Other Bank"},
+                  "Line": []}]
+    deposits = [{"TxnDate": "2026-05-12", "TotalAmt": 485.20,
+                 "DepositToAccountRef": {"name": "Mercury Checking 7227"},
+                 "Line": [{"DepositLineDetail": {"AccountRef": {"name": "Stripe Balance"}}}]}]
+    rows = mc.qbo_register(purchases, deposits, "Mercury Checking 7227")
+    assert [(r["cents"], r["category"]) for r in rows] == \
+        [(-10000, "Hosting"), (48520, "Stripe Balance")], rows
+
+    # Matching: amount must agree exactly, dates within the window; every
+    # unmatched row is NAMED on its own side. Two same-amount rows consume
+    # one match each rather than sharing it.
+    mrows = [{"date": "2026-05-10", "cents": -10000, "merchant": "Fly.io",
+              "mercury_category": "Software"},
+             {"date": "2026-05-20", "cents": -10000, "merchant": "Fly.io",
+              "mercury_category": "Software"},
+             {"date": "2026-05-25", "cents": -7500, "merchant": "Namespace",
+              "mercury_category": None}]
+    qrows = [{"date": "2026-05-11", "cents": -10000, "category": "Hosting"},
+             {"date": "2026-05-21", "cents": -10000, "category": "Hosting"}]
+    matched, mercury_only, qbo_only = mc.match(mrows, qrows, window_days=3)
+    assert len(matched) == 2
+    assert [r["merchant"] for r in mercury_only] == ["Namespace"]
+    assert qbo_only == []
+
+    # A date outside the window is not the same transaction.
+    _, m_only, q_only = mc.match(
+        [{"date": "2026-05-01", "cents": -10000, "merchant": "Fly.io",
+          "mercury_category": None}],
+        [{"date": "2026-05-30", "cents": -10000, "category": "Hosting"}], window_days=3)
+    assert len(m_only) == 1 and len(q_only) == 1, "a month apart is two findings, not a match"
+
+    # The audit prompt carries every row and the policy verbatim; the response
+    # parser survives prose around the JSON and refuses garbage.
+    prompt = mc.audit_prompt(
+        [{"date": "2026-05-10", "merchant": "Fly.io", "cents": -10000,
+          "mercury_category": "Software", "qbo_category": "Hosting"}],
+        policy="Compute for the product is COGS, not R&D.")
+    assert "Fly.io" in prompt and "COGS" in prompt and "Hosting" in prompt
+
+    good = 'Here are the findings:\n[{"merchant": "Fly.io", "issue": "x", ' \
+           '"suggested_account": "COGS compute"}]\nDone.'
+    parsed = mc.parse_findings(good)
+    assert parsed == [{"merchant": "Fly.io", "issue": "x",
+                       "suggested_account": "COGS compute"}]
+    assert mc.parse_findings("no json here") is None, "garbage must read as unavailable, not empty"
+    assert mc.parse_findings("[]") == []
+
+    # Journal entries touching the bank account are register rows too --
+    # Bookkeep's payout leg IS the deposit; reading only Purchase/Deposit
+    # would report the arrived payout as missing from the books.
+    je = [{"TxnDate": "2026-05-12", "Line": [
+        {"Amount": 485.20, "JournalEntryLineDetail": {
+            "PostingType": "Debit", "AccountRef": {"name": "Mercury Checking 7227"}}},
+        {"Amount": 485.20, "JournalEntryLineDetail": {
+            "PostingType": "Credit", "AccountRef": {"name": "Stripe Balance"}}}]}]
+    jrows = mc.je_register(je, "Mercury Checking 7227")
+    assert [(r["cents"], r["category"]) for r in jrows] == [(48520, "(journal entry)")], jrows
+
+    # Default account translation: Mercury's bullets become the QBO name.
+    assert mc.default_qbo_name("Mercury Checking ••7227") == "Mercury Checking 7227"
+
+
 def _writer() -> None:
     from . import writer as wr
 
@@ -465,7 +558,7 @@ def _reports() -> None:
 
 def run() -> int:
     for check in (_month_maths, _stripe_side, _qbo_side, _comparison,
-                  _mapping_file, _writer, _drift, _reports):
+                  _mapping_file, _mercury, _writer, _drift, _reports):
         check()
     print("self-test OK")
     return 0

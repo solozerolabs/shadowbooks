@@ -149,6 +149,37 @@ documents by default. If yours posts sales receipts or deposits, pass
 in the period, so a zero on the compared side can be told apart from a zero in
 the books.
 
+## The expense side
+
+```bash
+python -m shadowbooks.mercury --month 2026-08
+python -m shadowbooks.mercury --month 2026-08 --no-audit   # reconciliation only
+```
+
+The Stripe checker watches money coming in. This watches money going out:
+every settled bank transaction matched against the QuickBooks register for
+that account -- Purchases, Deposits, and journal-entry legs -- by exact amount
+within a date window. Rows that match nothing are named on whichever side they
+came from. Pending transactions are listed but never matched; money that has
+not settled is in nobody's ledger yet.
+
+That layer is deterministic and owns the exit code (`0` agreed, `2`
+discrepancy, `3` nothing to compare).
+
+**The categorisation audit is advisory and separate.** Your bank categorises
+transactions, your books categorise them again, and both can be wrong. Once a
+month the matched rows -- merchant, amount, both categories -- go to a
+frontier model along with `policy.md`, which flags disagreements that matter.
+It reads and comments. It categorises nothing, posts nothing, and cannot turn
+a red month green: no API key, no matched rows, or a failed call all render as
+"the audit did not run," never as "nothing was wrong." An auditor that is 98%
+right is not an auditor, which is exactly why the model sits on the advisory
+side of this line and the arithmetic sits on the other.
+
+Copy `policy.example.md` to `policy.md` and write the distinctions that are
+easy and expensive to get wrong. `MERCURY_API_TOKEN` reads the bank;
+`ANTHROPIC_API_KEY` enables the audit; the reconciliation runs without it.
+
 ## The writer
 
 ```bash
