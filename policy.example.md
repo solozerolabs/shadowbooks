@@ -15,3 +15,8 @@ and your books disagree with this file.
 - Contractor payments for product work are COGS; for internal tooling, R&D.
 - Anything under $25 from a marketplace is likely a subscription, not supplies.
 - Transfers between our own accounts are never expenses.
+- Money the founder puts into the company is owner's capital (equity), never
+  income. This is the most expensive line here to get wrong: a funding
+  transfer filed as income overstates revenue by its full amount and creates
+  tax on money nobody earned. Flag any large inbound transfer sitting in an
+  income account.
