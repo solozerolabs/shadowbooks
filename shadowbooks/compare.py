@@ -56,12 +56,20 @@ def _bucket_totals(by_account: dict[str, int], mapping: dict[str, str]) -> tuple
 
 
 def compare(stripe_summary: dict, qbo_totals: dict, mapping: dict[str, str],
-            tolerance_cents: int = 0) -> dict:
+            tolerance_cents: int = 0, books_start: str | None = None) -> dict:
     """Line the two sides up in one sign convention and subtract.
 
     QBO arrives debit-positive. Revenue is credit-normal, so the gross bucket is
     negated exactly once, here, to face Stripe's money-in-is-positive gross.
     Fees and clearing are debit-normal and need no flip.
+
+    `books_start` is the company file's start date. A period reaching back
+    before it cannot belong to this entity in this period no matter how
+    exactly the two sides agree, and agreement is all the arithmetic can see.
+    This exists because a month once read OK on every bucket while the books
+    carried a personal transaction from three months before the company file
+    began: two systems agreeing about a number says nothing about whose number
+    it is.
     """
     buckets, unmapped = _bucket_totals(qbo_totals["by_account"], mapping)
 
@@ -92,9 +100,15 @@ def compare(stripe_summary: dict, qbo_totals: dict, mapping: dict[str, str],
 
     empty = stripe_summary["txn_count"] == 0 and qbo_totals["line_count"] == 0
     uncategorised = stripe_summary.get("uncategorised", [])
+    # Straddling counts: half a period's transactions predating the books is
+    # still half a period that cannot belong here.
+    pre_start = (books_start
+                 if books_start and stripe_summary["period_start"] < books_start
+                 else None)
     if empty:
         status = "NO_DATA"
-    elif all(d["within_tolerance"] for d in deltas) and not unmapped and not uncategorised:
+    elif (all(d["within_tolerance"] for d in deltas) and not unmapped
+          and not uncategorised and not pre_start):
         status = "OK"
     else:
         status = "DISCREPANCY"
@@ -108,6 +122,7 @@ def compare(stripe_summary: dict, qbo_totals: dict, mapping: dict[str, str],
         "deltas": deltas,
         "unmapped_accounts": unmapped,
         "uncategorised_stripe": uncategorised,
+        "before_books_start": pre_start,
         "stripe": {"txn_count": stripe_summary["txn_count"],
                    "by_category": stripe_summary["gross"],
                    "fees_by_category": stripe_summary["fees"],
@@ -145,6 +160,14 @@ def render(result: dict) -> str:
         out += ["", "Nothing was compared, but the period is not empty in QuickBooks. "
                     "The connector may post a shape this run did not read:",
                 "", "".join(f"- {k}: {'unknown' if v < 0 else v}\n" for k, v in counts.items())]
+
+    if result.get("before_books_start"):
+        out += ["", "## This period reaches back before the books begin", "",
+                f"The company file starts {result['before_books_start']}, and this period "
+                f"starts {result['period'][0]}. Whatever the two sides agree about, these "
+                "transactions cannot belong to this entity in this period -- they are a "
+                "connector importing history that predates the books. Agreement about a "
+                "number is not evidence about whose number it is."]
 
     if result["unmapped_accounts"]:
         out += ["", "## Unmapped accounts", "",

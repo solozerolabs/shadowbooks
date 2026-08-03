@@ -271,6 +271,77 @@ def _comparison() -> None:
     assert ghost["status"] == "DISCREPANCY", "entries with no Stripe activity behind them"
 
 
+def _period_guard() -> None:
+    # A month that ends before the books begin cannot belong to this entity in
+    # this period, however perfectly the two sides agree about the number.
+    # Every bucket read 0.00 and the status read OK while the books carried a
+    # personal transaction from three months before the company file existed;
+    # arithmetic agreement is not entity membership, and nothing was asking.
+    stripe_side = stripe.summarise_rows(
+        [{"reporting_category": "charge", "amount": 50000, "fee": 1480}], "2026-05")
+    books = {"entity": "JournalEntry", "period_start": "2026-05-01",
+             "period_end": "2026-05-31", "doc_count": 1, "line_count": 3,
+             "by_account": {"Sales": -50000, "Stripe Fees": 1480,
+                            "Stripe Clearing": 48520}}
+
+    clean = cmp.compare(stripe_side, books, MAPPING)
+    assert clean["status"] == "OK", "control: without a start date this still reconciles"
+
+    guarded = cmp.compare(stripe_side, books, MAPPING, books_start="2026-08-01")
+    assert guarded["status"] == "DISCREPANCY", "a pre-start month must not read OK"
+    assert guarded["before_books_start"] == "2026-08-01"
+    assert "2026-08-01" in cmp.render(guarded)
+    assert "before" in cmp.render(guarded).lower()
+
+    # A month that STARTS before but ends after is a partial period, still worth
+    # naming -- half its transactions cannot belong to the entity.
+    aug = cmp.compare(stripe.summarise_rows(
+        [{"reporting_category": "charge", "amount": 50000, "fee": 1480}], "2026-07"),
+        {**books, "period_start": "2026-07-01", "period_end": "2026-07-31"},
+        MAPPING, books_start="2026-07-15")
+    assert aug["status"] == "DISCREPANCY", "a period straddling the start date is a finding"
+
+    # A month wholly after the start date is unaffected.
+    ok = cmp.compare(stripe.summarise_rows(
+        [{"reporting_category": "charge", "amount": 50000, "fee": 1480}], "2026-09"),
+        {**books, "period_start": "2026-09-01", "period_end": "2026-09-30"},
+        MAPPING, books_start="2026-08-01")
+    assert ok["status"] == "OK", ok.get("before_books_start")
+    assert ok["before_books_start"] is None
+
+    # No start date supplied: the guard is silent, never a false alarm.
+    assert cmp.compare(stripe_side, books, MAPPING, books_start=None)["status"] == "OK"
+
+    # THE WIRING, not just the logic. The first version of company_start_date
+    # asked QBO for one column; QBO 400s that ("Property CompanyStartDate not
+    # found for Entity CompanyInfo"), the except swallowed it, None came back,
+    # and the guard above was silently inert against real books while every
+    # assertion in this function still passed. The unit tests were green and
+    # the feature did nothing. So: pin the query shape, and pin that a failure
+    # is announced rather than quietly disarming the guard.
+    seen = []
+    real_query = qbo.query
+    try:
+        qbo.query = lambda sql: seen.append(sql) or {
+            "CompanyInfo": [{"CompanyStartDate": "2026-08-01"}]}
+        assert qbo.company_start_date() == "2026-08-01"
+        assert seen == ["select * from CompanyInfo"], \
+            f"CompanyInfo rejects column projection; must select *, got {seen}"
+
+        def boom(sql):
+            raise qbo.QBOError("simulated 400")
+        qbo.query = boom
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert qbo.company_start_date() is None
+        assert "guard is OFF" in err.getvalue(), \
+            "a guard that disarms itself must say so; silence reads as coverage"
+    finally:
+        qbo.query = real_query
+
+
 def _mapping_file() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "m.json"
@@ -558,7 +629,7 @@ def _reports() -> None:
 
 def run() -> int:
     for check in (_month_maths, _stripe_side, _qbo_side, _comparison,
-                  _mapping_file, _mercury, _writer, _drift, _reports):
+                  _period_guard, _mapping_file, _mercury, _writer, _drift, _reports):
         check()
     print("self-test OK")
     return 0

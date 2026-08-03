@@ -15,6 +15,7 @@ from __future__ import annotations
 import collections
 import json
 import os
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -153,6 +154,27 @@ def totals_from_docs(docs: list[dict]) -> tuple[dict[str, int], int]:
             totals[account] += cents if posting == "Debit" else -cents
             lines_seen += 1
     return dict(totals), lines_seen
+
+
+def company_start_date() -> str | None:
+    """When this company file begins. A connector importing transactions from
+    before it is importing somebody else's history.
+
+    `select *`, not a column projection: QBO answers
+    "Property CompanyStartDate not found for Entity CompanyInfo" with a 400 to
+    the narrower query. The first version of this asked for the column, caught
+    the 400, and returned None -- so the guard downstream was silently inert
+    and every pre-start month kept reading OK. A guard that fails open without
+    saying so is worse than no guard: it looks like coverage.
+    """
+    try:
+        got = query("select * from CompanyInfo")
+    except QBOError as exc:
+        print(f"shadowbooks: could not read the company start date ({exc}); "
+              "the pre-start-date guard is OFF for this run.", file=sys.stderr)
+        return None
+    rows = got.get("CompanyInfo") or []
+    return (rows[0].get("CompanyStartDate") or None) if rows else None
 
 
 def account_totals(start: str, end: str, entity: str = "JournalEntry") -> dict:

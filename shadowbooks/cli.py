@@ -28,7 +28,8 @@ def build(args) -> dict:
     totals["entity_counts"] = qbo.entity_counts(first_day, last_day)
 
     mapping = cmp.load_mapping(args.mapping)
-    return cmp.compare(summary, totals, mapping, tolerance_cents=args.tolerance)
+    return cmp.compare(summary, totals, mapping, tolerance_cents=args.tolerance,
+                       books_start=qbo.company_start_date())
 
 
 def main(argv: list[str] | None = None) -> int:
