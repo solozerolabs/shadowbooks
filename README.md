@@ -66,6 +66,13 @@ Environment:
 A restricted Stripe key with read scope is enough. Don't give it a live secret
 key -- nothing here needs write access, so nothing here should hold it.
 
+The QBO access token expires hourly. `shadowbooks.qbo_refresh` mints a fresh one
+from `QBO_REFRESH_TOKEN`, `QBO_CLIENT_ID` and `QBO_CLIENT_SECRET`, and prints
+`<access_token> <refresh_token>`. Intuit ROTATES the refresh token on use, so
+persist BOTH values it prints -- keep only the access token and the next run
+authenticates with a dead refresh token. `qbo.py` itself stays read-only and
+never mints credentials; this is the one module that does.
+
 ```bash
 python -m shadowbooks                    # last complete month
 python -m shadowbooks --month 2026-07

@@ -11,3 +11,8 @@ venv/
 
 # Your categorisation policy is yours; the example is the shipped one.
 policy.md
+
+# Company-specific mapping notes and local run wrappers (name your own accounts,
+# vendors, and secret store). The tool ships generic; these stay yours.
+mercury-qbo-mapping-rules.md
+scripts/

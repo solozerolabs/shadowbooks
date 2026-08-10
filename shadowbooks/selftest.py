@@ -427,6 +427,32 @@ def _mercury() -> None:
         [{"date": "2026-05-30", "cents": -10000, "category": "Hosting"}], window_days=3)
     assert len(m_only) == 1 and len(q_only) == 1, "a month apart is two findings, not a match"
 
+    # A payout booked twice -- the bank-feed deposit AND the connector's JE leg
+    # for the same $485.20 -- is a double count, not a missing transaction. One
+    # matches the single bank deposit; the leftover is a duplicate, not an orphan.
+    matched2, m2, q2 = mc.match(
+        [{"date": "2026-05-12", "cents": 48520, "merchant": "Stripe payout",
+          "mercury_category": None}],
+        [{"date": "2026-05-12", "cents": 48520, "category": "Stripe Balance"},
+         {"date": "2026-05-12", "cents": 48520, "category": "(journal entry)"}],
+        window_days=3)
+    assert len(matched2) == 1 and not m2 and len(q2) == 1
+    dupes, orphans = mc.flag_double_posts(matched2, q2, window_days=3)
+    assert len(dupes) == 1 and dupes[0]["duplicate_of"] == "Stripe payout"
+    assert orphans == [], "the twin of a matched bank row is a double-post, not an orphan"
+
+    # A leftover with no matching bank movement is a genuine orphan, never mislabelled.
+    d3, o3 = mc.flag_double_posts(
+        [{"date": "2026-05-10", "cents": -10000, "merchant": "Fly.io"}],
+        [{"date": "2026-05-20", "cents": -5000, "category": "External Payment"}], window_days=3)
+    assert d3 == [] and len(o3) == 1, "a different amount is not a duplicate"
+
+    # The double-post must reach the READER under its own heading, not hide as a
+    # generic 'no bank transaction backs it' orphan.
+    _, body = mc.render("2026-05", "Mercury Checking 7227", matched2, [], q2, [], None)
+    assert "Booked twice" in body and "duplicates the Stripe payout match" in body, \
+        "a double count must be named as one, not read as a missing transaction"
+
     # The audit prompt carries every row and the policy verbatim; the response
     # parser survives prose around the JSON and refuses garbage.
     prompt = mc.audit_prompt(
@@ -627,9 +653,30 @@ def _reports() -> None:
     assert "NO DATA" in cmp.render(blank)
 
 
+def _qbo_refresh() -> None:
+    import base64
+    import urllib.parse
+    from . import qbo_refresh as qr
+
+    # The whole failure surface is the auth encoding: a wrong Basic header or an
+    # unencoded body. Build the request and read it back -- no network.
+    req = qr.build_refresh_request("client-abc", "secret-xyz", "RT-123")
+    assert req.method == "POST" and req.full_url == qr.TOKEN_ENDPOINT
+    basic = req.get_header("Authorization").split(" ", 1)[1]
+    assert base64.b64decode(basic).decode() == "client-abc:secret-xyz", "Basic auth must be id:secret"
+    assert req.get_header("Content-type") == "application/x-www-form-urlencoded"
+    parsed = urllib.parse.parse_qs(req.data.decode())
+    assert parsed == {"grant_type": ["refresh_token"], "refresh_token": ["RT-123"]}, parsed
+
+    # A refresh token in the URL or query string would leak it into logs; it
+    # belongs in the POST body only.
+    assert "RT-123" not in req.full_url, "the refresh token must never ride in the URL"
+
+
 def run() -> int:
     for check in (_month_maths, _stripe_side, _qbo_side, _comparison,
-                  _period_guard, _mapping_file, _mercury, _writer, _drift, _reports):
+                  _period_guard, _mapping_file, _mercury, _qbo_refresh, _writer,
+                  _drift, _reports):
         check()
     print("self-test OK")
     return 0

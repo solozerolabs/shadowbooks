@@ -163,6 +163,29 @@ def match(mercury_side: list[dict], qbo_side: list[dict],
     return matched, mercury_only, unused
 
 
+def flag_double_posts(matched: list[dict], qbo_only: list[dict],
+                      window_days: int = 3) -> tuple[list[dict], list[dict]]:
+    """Split leftover book entries into likely double-posts and genuine orphans.
+
+    A book entry left unmatched whose amount and date coincide with a bank
+    transaction that ALREADY matched a different book entry is the signature of
+    two connectors posting the same item -- the bank-feed deposit of a Stripe
+    payout AND the Stripe connector's journal-entry leg, both landing on this
+    account. One matches the single bank row; the other has no bank movement of
+    its own because there was only ever one. That is a double count, not a
+    missing transaction, and 'no bank transaction backs it' would misread it.
+    """
+    dupes, orphans = [], []
+    for q in qbo_only:
+        twin = next((m for m in matched if m["cents"] == q["cents"]
+                     and _days(m["date"], q["date"]) <= window_days), None)
+        if twin:
+            dupes.append({**q, "duplicate_of": twin["merchant"]})
+        else:
+            orphans.append(q)
+    return dupes, orphans
+
+
 # ----------------------------------------------------------------------- audit
 
 def audit_prompt(rows: list[dict], policy: str) -> str:
@@ -244,10 +267,19 @@ def render(month: str, account: str, matched: list, mercury_only: list,
     if mercury_only:
         out += ["", "## The bank moved this money; the books have no record", ""]
         out += [f"- {r['date']} {r['merchant']} {r['cents'] / 100:,.2f}" for r in mercury_only]
-    if qbo_only:
+    dupes, orphans = flag_double_posts(matched, qbo_only)
+    if orphans:
         out += ["", "## The books record this; no bank transaction backs it", ""]
         out += [f"- {r['date']} {r.get('payee') or r['category']} {r['cents'] / 100:,.2f}"
-                for r in qbo_only]
+                for r in orphans]
+    if dupes:
+        out += ["", "## Booked twice -- one bank transaction, two book entries", "",
+                "The bank moved this money once; the books record it twice. This is the "
+                "signature of two connectors posting the same item -- e.g. the bank-feed "
+                "deposit AND the Stripe connector's payout journal entry. Match them in "
+                "QuickBooks so one entry remains, not two.", ""]
+        out += [f"- {r['date']} {r.get('payee') or r['category']} {r['cents'] / 100:,.2f} "
+                f"(duplicates the {r['duplicate_of']} match)" for r in dupes]
     if pending:
         out += ["", "## Pending (not yet anyone's ledger)", ""]
         out += [f"- {t.get('counterpartyName', '?')} {t['amount']:,.2f}" for t in pending]
